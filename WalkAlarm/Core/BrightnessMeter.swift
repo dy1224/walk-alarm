@@ -92,6 +92,9 @@ final class BrightnessMeter: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         }
     }
 
+    /// 울림 화면의 흐린 카메라 배경(`AVCaptureVideoPreviewLayer`)에 붙일 세션.
+    var previewSession: AVCaptureSession { session }
+
     func stop() {
         sessionQueue.async { [self] in
             if session.isRunning {

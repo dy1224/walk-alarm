@@ -3,23 +3,11 @@ import Foundation
 import Observation
 import UIKit
 
-/// 밝기 변화 판정값. 3단계에서는 화면 미리보기와 CSV의 `significant` 열에만 쓴다.
-/// 4단계에서 설정 화면으로 조정할 수 있게 옮긴다.
-enum Detection {
-    /// 한 번의 변화로 인정할 최소 밝기 차 (Bv).
-    static let deltaBv = 0.5
-    /// 변화 횟수를 세는 구간 (초).
-    static let windowSec = 10.0
-    /// 이동으로 판정할 최소 변화 횟수.
-    static let minChanges = 3
-    /// 다시 울리기까지의 무변화 시간 (초).
-    static let stillSec = 15.0
-}
-
 /// 밝기 측정 화면의 상태.
 ///
 /// 1초마다 카메라가 모은 프레임의 Bv 평균 B(t)를 만들고, 직전 값과의 차로
 /// 유의미한 변화를 센다. 최근 60초를 그래프로 보여 주고 CSV로 남긴다.
+/// 판정값은 `DetectionSettings`(디버그 화면에서 조정)를 그대로 쓴다. 울림 세션의 판정은 `AlarmStateMachine`이 따로 한다.
 @MainActor
 @Observable
 final class BrightnessModel {
@@ -208,11 +196,12 @@ final class BrightnessModel {
         let summary = meter.drain()
         let b = summary.meanBv
 
+        let p = DetectionSettings.shared.values
         var delta: Double?
         var significant = false
         if let b, let previousBv {
             delta = b - previousBv
-            significant = abs(b - previousBv) >= Detection.deltaBv
+            significant = abs(b - previousBv) >= p.deltaBv
         }
         if let b {
             previousBv = b
@@ -224,15 +213,15 @@ final class BrightnessModel {
             changeTimes.append(now)
             lastChangeAt = now
         }
-        changeTimes.removeAll { now.timeIntervalSince($0) > Detection.windowSec }
+        changeTimes.removeAll { now.timeIntervalSince($0) > p.windowSec }
         changesInWindow = changeTimes.count
         stillSeconds = now.timeIntervalSince(lastChangeAt ?? startedAt ?? now)
 
         if b == nil {
             verdict = .noData
-        } else if changesInWindow >= Detection.minChanges {
+        } else if changesInWindow >= p.minChanges {
             verdict = .moving
-        } else if stillSeconds >= Detection.stillSec {
+        } else if stillSeconds >= p.stillSec {
             verdict = .still
         } else {
             verdict = .waiting

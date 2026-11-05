@@ -7,6 +7,7 @@ struct HomeView: View {
 
     @State private var settings = AlarmSettings.shared
     @State private var scheduler = AlarmScheduler.shared
+    @State private var params = DetectionSettings.shared
     @State private var isPickerOpen = false
     @Environment(\.openURL) private var openURL
 
@@ -86,13 +87,21 @@ struct HomeView: View {
         return settings.timeUntilNextText
     }
 
+    /// 예: `10분`, `1분 30초`
+    private var unlockText: String {
+        let s = Int(params.values.unlockSec)
+        if s % 60 == 0 { return "\(s / 60)분" }
+        if s < 60 { return "\(s)초" }
+        return "\(s / 60)분 \(s % 60)초"
+    }
+
     private func missionCard(_ started: Date) -> some View {
         GlassCard(cornerRadius: 20, padding: 18) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("미션 시작으로 열렸어요")
                     .font(Theme.body)
                     .foregroundStyle(Theme.ink)
-                Text("\(AppLogger.stamp(started).prefix(8))에 알람 화면의 미션 시작 버튼을 눌렀어요. 걸으면 멈추는 판정은 4단계에서 붙습니다.")
+                Text("\(AppLogger.stamp(started).prefix(8))에 알람 화면의 미션 시작 버튼을 눌러 울림을 시작했어요.")
                     .font(Theme.label)
                     .foregroundStyle(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
@@ -141,13 +150,18 @@ struct HomeView: View {
         } else {
             GlassCard(cornerRadius: 20, padding: 18) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("3단계 확인용 빌드예요")
+                    Text("걸어야 멈춰요")
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
-                    Text("측정 탭에서 폰을 들고 방에서 밖까지 걸으며 밝기를 기록해 주세요. 이 기록으로 4단계의 '걸으면 멈추는' 기준을 맞춥니다.")
+                    Text("알람이 울리면 폰을 들고 밖으로 나가세요. 걷는 동안만 소리가 멈추고, 모두 \(unlockText) 걸으면 '도착했어요'로 끌 수 있어요.")
                         .font(Theme.label)
                         .foregroundStyle(Theme.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
+                    if settings.isEnabled, let chain = scheduler.dailyChain {
+                        Text("연쇄 알람 \(chain.ids.count)개 · \(AlarmScheduler.dayStamp(chain.base.addingTimeInterval(AlarmScheduler.chainInterval)))부터 2분마다")
+                            .font(Theme.label)
+                            .foregroundStyle(Theme.dawnCool)
+                    }
                 }
             }
         }

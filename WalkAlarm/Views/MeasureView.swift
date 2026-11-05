@@ -1,13 +1,14 @@
 import Charts
 import SwiftUI
 
-/// 밝기 측정 화면 (3단계).
+/// 밝기 측정 화면 (3단계, 4단계부터는 판정값 확인용).
 ///
 /// 방에서 밖까지 폰을 들고 걸으며 후면 카메라로 밝기(Bv)를 잰다.
 /// 최근 60초 그래프, 판정 미리보기, 구간 표시, CSV 내보내기.
 struct MeasureView: View {
 
     @State private var model = BrightnessModel.shared
+    @State private var params = DetectionSettings.shared
     @State private var isStarting = false
     @State private var isDeleteConfirmOpen = false
     @Environment(\.openURL) private var openURL
@@ -76,7 +77,7 @@ struct MeasureView: View {
                 cardTitle("최근 60초")
                 chart
                     .frame(height: 180)
-                Text("점은 한 번에 \(String(format: "%.1f", Detection.deltaBv)) Bv 이상 바뀐 순간이에요.")
+                Text("점은 한 번에 \(String(format: "%.1f", params.values.deltaBv)) Bv 이상 바뀐 순간이에요.")
                     .font(Theme.label)
                     .foregroundStyle(Theme.inkSoft)
             }
@@ -137,14 +138,14 @@ struct MeasureView: View {
                 cardTitle("판정 미리보기")
                 InfoRow(label: "지금 판정", value: model.isMeasuring ? model.verdict.text : "–")
                 InfoRow(
-                    label: "최근 \(Int(Detection.windowSec))초 변화",
-                    value: "\(model.changesInWindow) / \(Detection.minChanges)회"
+                    label: "최근 \(Int(params.values.windowSec))초 변화",
+                    value: "\(model.changesInWindow) / \(params.values.minChanges)회"
                 )
                 InfoRow(
                     label: "변화 없이 지난 시간",
-                    value: model.isMeasuring ? "\(Int(model.stillSeconds))초 / \(Int(Detection.stillSec))초" : "–"
+                    value: model.isMeasuring ? "\(Int(model.stillSeconds))초 / \(Int(params.values.stillSec))초" : "–"
                 )
-                Text("4단계에서 알람을 멈추고 다시 울릴 기준이에요. 걸으면서 이 값이 맞게 바뀌는지 봐 주세요.")
+                Text("알람을 멈추고 다시 울릴 기준이에요(걸음 조건은 울림 화면에서만 써요). 값은 디버그 화면에서 바꿀 수 있어요.")
                     .font(Theme.label)
                     .foregroundStyle(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)

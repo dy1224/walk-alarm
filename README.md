@@ -18,17 +18,31 @@
 | --- | --- | --- |
 | 1 | 빈 앱 + 빌드 워크플로 + 로그 화면 | ✅ 실기기 통과 (2026-09-25) |
 | 2 | AlarmKit 알람 1개 + "미션 시작" 버튼으로 앱 열기 | ✅ 실기기 통과 (2026-09-25) |
-| 3 | 카메라 Bv 측정 + 실시간 그래프 + CSV 내보내기 | 🔄 코드 완료 · 실기기 확인 대기 |
-| 4 | 상태 머신 + 앱 내 울림/일시정지 + 연쇄 알람 + "도착했어요" | ⬜ |
+| 3 | 카메라 Bv 측정 + 실시간 그래프 + CSV 내보내기 | ✅ v0.3.0 build 6, 측정 1회차 완료 |
+| 4 | 상태 머신 + 앱 내 울림/일시정지 + 연쇄 알람 + "도착했어요" | 🔄 v0.4.0 build 7 · 실기기 확인 대기 |
 
-3단계 앱에는 "측정" 탭이 추가됐다. 후면 카메라 프레임의 EXIF BrightnessValue(Bv)를 1초마다 평균 내어
+(4단계) 알람이 울리면 "미션 시작"으로 앱이 열리고 **울림 화면**이 전체를 덮는다. 앱 안에서 경고음이
+무음 스위치와 상관없이 반복해서 울리고, 폰을 들고 걸어서 **밝기가 연속으로 바뀌고 걸음 수도 늘어나는 동안만** 소리가 멈춘다.
+멈춰 서면 15초 뒤 다시 울리고, 앱을 벗어나면 바로 다시 울린다. 화면을 두드리면 60초 동안 소리만 멈춘다(엘리베이터·신호등용, 시간은 안 쌓임).
+걸은 시간이 10분 쌓이면 "도착했어요"로 끈다. 본 알람과 함께 **2분 간격 연쇄 알람 15개**를 미리 예약해 두고, 해제할 때만 취소한다.
+
+상태 머신 (`Core/AlarmStateMachine.swift` 한 곳에서만 전환, 전환마다 로그):
+
+```
+IDLE → (알람 시각) → RINGING
+RINGING → (밝기 연속 변화 + 걸음 증가) → MOVING
+MOVING → (변화 없음 / 앱 이탈) → RINGING
+RINGING·MOVING → (화면 두드림) → GRACE
+GRACE → (TAP_GRACE_SEC 경과 / 앱 이탈) → RINGING
+GRACE → (다시 이동 시작) → MOVING
+MOVING·GRACE → (도착했어요 버튼, 누적 ≥ UNLOCK_SEC) → DISMISSED → (닫기) → IDLE
+```
+
+(3단계) "측정" 탭: 후면 카메라 프레임의 EXIF BrightnessValue(Bv)를 1초마다 평균 내어
 최근 60초 그래프와 판정 미리보기(변화 횟수·무변화 시간)를 보여 주고, 측정마다 CSV 두 개(1초 요약·프레임 원자료)를 남긴다.
-걸으면서 방·복도·엘리베이터·밖 구간을 눌러 두면 CSV에 같이 기록된다.
-목표는 **방에서 밖까지 걸으며 밝기 로그를 확보**해 4단계 판정값(DELTA_BV 등)을 맞추는 것.
 
 (2단계) 저장한 시각에 AlarmKit 시스템 알람을 매일 울린다. 알람 화면에는 "미션 시작" 버튼 하나만 있고,
-누르면 알람이 멈추면서 앱이 열린다. 디버그 화면의 "1분 뒤 알람 테스트"로 잠금·무음 상태에서 바로 확인할 수 있다.
-무료 Apple ID 서명에서 AlarmKit이 잠금·무음 상태로 울리는 것을 확인했다.
+누르면 알람이 멈추면서 앱이 열린다. 무료 Apple ID 서명에서 AlarmKit이 잠금·무음 상태로 울리는 것을 확인했다.
 
 ---
 
@@ -51,23 +65,31 @@ walk-alarm/
     │   ├── AppInfo.swift           버전·기기 정보
     │   ├── Theme.swift             Night/Dawn/Signal/Ink 색, 세리프 글꼴
     │   ├── AlarmSettings.swift     알람 시각 저장 (UserDefaults)
-    │   ├── AlarmScheduler.swift    AlarmKit 권한·예약·취소, 상태 변화 로그
-    │   ├── BrightnessMeter.swift   후면 카메라 프레임 EXIF Bv 읽기 (계산 Bv 대체)
-    │   ├── BrightnessModel.swift   1초 평균 B(t), 유의미한 변화 판정 미리보기, 측정 시작/멈춤
+    │   ├── AlarmScheduler.swift    AlarmKit 권한·매일 알람·연쇄 알람 15개 예약/취소, 울림 감지
+    │   ├── AlarmStateMachine.swift 울림 세션 상태 머신 (IDLE/RINGING/MOVING/GRACE/DISMISSED), 1초 판정
+    │   ├── AlarmSound.swift        앱 내 경고음 (.playback, 반복, 멈춤 = 볼륨 0)
+    │   ├── StepCounter.swift       CMPedometer 걸음 수, 권한 상태
+    │   ├── DetectionSettings.swift 판정 파라미터 7개 (UserDefaults)
+    │   ├── RingRecorder.swift      울림 세션 CSV (1초 한 줄 + 사건)
+    │   ├── BrightnessMeter.swift   후면 카메라 프레임 EXIF Bv 읽기, 프리뷰용 세션
+    │   ├── BrightnessModel.swift   (측정 탭) 1초 평균 B(t), 판정 미리보기, 측정 시작/멈춤
     │   ├── MeasurementRecorder.swift  측정 CSV (1초 요약 / 프레임 원자료)
-    │   └── AlarmIntents.swift      알람 화면 "미션 시작" 버튼 (멈춤 + 앱 열기)
+    │   └── AlarmIntents.swift      알람 화면 "미션 시작" 버튼 (멈춤 + 앱 열기 + 울림 시작)
     ├── Views/
-    │   ├── RootView.swift          탭 3개 (알람 / 측정 / 디버그)
+    │   ├── RootView.swift          탭 3개 (알람 / 측정 / 디버그) + 울림 화면 전체 덮기
+    │   ├── RingingView.swift       울림 화면 (남은 시간, 빛의 선, 잠깐 멈춤, 도착했어요, 해제 연출)
     │   ├── HomeView.swift          알람 설정 화면
     │   ├── MeasureView.swift       밝기 측정: 현재 Bv, 60초 그래프, 판정 미리보기, 구간 표시, CSV
-    │   ├── DebugView.swift         디버그 화면
+    │   ├── DebugView.swift         디버그 화면 (울림 테스트, 판정 파라미터, 연쇄 알람, 울림 CSV, 로그)
     │   ├── LogViewerView.swift     로그 전체 보기
     │   └── Components/
-    │       └── GlassCard.swift     Liquid Glass 카드, InfoRow
+    │       ├── GlassCard.swift     Liquid Glass 카드, InfoRow
+    │       ├── LightLine.swift     실시간 Bv로 출렁이는 빛의 선
+    │       └── CameraPreview.swift 흐린 배경용 카메라 프리뷰
     ├── Resources/
     │   └── Assets.xcassets/        앱 아이콘, AccentColor, LaunchBackground
     └── Support/
-        └── Info.plist              권한 문구, UIBackgroundModes: audio
+        └── Info.plist              권한 문구(카메라·동작·알람), UIBackgroundModes: audio
 ```
 
 ---
@@ -145,7 +167,19 @@ gh run download --name WalkAlarm-unsigned-ipa
 
 ## 3. 실기기 테스트 체크리스트
 
-### 3단계 (지금)
+### 4단계 (지금)
+
+- [ ] 잠금·무음 상태에서 알람이 울린다
+- [ ] 시스템 알람을 끈 뒤에도 2분 뒤 연쇄 알람이 울린다
+- [ ] 걸으면 소리가 멈추고, 서면 15초 뒤 다시 울린다
+- [ ] 렌즈만 가렸다 떼면 MOVING으로 넘어가지 않는다 (걸음 조건)
+- [ ] 화면을 두드리면 60초간 조용하고, 그동안 누적 시간은 오르지 않는다
+- [ ] 앱을 벗어나면 계속 울린다
+- [ ] 누적 10분 전에는 "도착했어요" 버튼이 눌리지 않는다
+- [ ] 10분을 채우고 버튼을 누르면 알람이 완전히 꺼지고 연쇄 알람도 사라진다
+- [ ] 배경이 누적 시간에 따라 밤에서 새벽으로 밝아진다
+
+### 3단계 (측정 1회차 완료, 2026-09-25)
 
 - [ ] 측정 탭에서 "측정 시작" → 카메라 권한 허용 → 1초마다 Bv가 바뀌고 그래프가 그려진다
 - [ ] 손으로 카메라를 가리거나 불빛에 비추면 Bv가 크게 변하고 그래프에 점(유의미한 변화)이 찍힌다
@@ -173,27 +207,24 @@ gh run download --name WalkAlarm-unsigned-ipa
 - [x] "로그 파일 내보내기" 로 공유 시트가 뜨고 파일을 내보낼 수 있다
 - [x] 앱을 껐다 켠 뒤에도 이전 로그가 파일에 남아 있다 (내보내서 확인)
 
-### 4단계까지 끝난 뒤 (최종)
-
-- [ ] 잠금 상태·무음 모드에서 알람이 울린다
-- [ ] 시스템 알람을 끈 뒤에도 연쇄 알람이 다시 울린다
-- [ ] 이동 중 일시정지, 멈추면 재개된다
-- [ ] 앱을 벗어나면 계속 울린다
-- [ ] UNLOCK_SEC 전에는 "도착했어요" 버튼이 눌리지 않는다
-
 ---
 
-## 판정 파라미터 (3·4단계에서 사용)
+## 판정 파라미터 (4단계)
 
-실측 전 임시값. 설정 화면에서 조정할 수 있게 만든다.
+디버그 화면에서 조정하고 UserDefaults에 저장한다. DELTA_BV는 3단계 측정으로 0.5 → 0.7
+(손 떨림 거짓 이동 3/20 → 0/20, 걷기 판정 91% 유지).
 
-| 파라미터 | 초기값 | 의미 |
+| 파라미터 | 값 | 의미 |
 | --- | --- | --- |
-| DELTA_BV | 0.5 Bv | 한 번의 변화로 인정할 최소 밝기 차 |
+| DELTA_BV | 0.7 Bv | 한 번의 변화로 인정할 최소 밝기 차 |
 | WINDOW_SEC | 10 s | 변화 횟수를 세는 구간 |
 | MIN_CHANGES | 3회 | 이동으로 판정할 최소 변화 횟수 |
+| MIN_STEPS | 5걸음 | 같은 WINDOW_SEC 안에서 이동으로 인정할 최소 걸음 증가 |
 | STILL_SEC | 15 s | 다시 울리기까지의 무변화 시간 |
-| UNLOCK_SEC | 180 s | "도착했어요" 버튼이 활성화되는 누적 이동 시간 |
+| TAP_GRACE_SEC | 60 s | 화면을 두드렸을 때 소리를 미루는 시간 |
+| UNLOCK_SEC | 600 s | "도착했어요" 버튼이 활성화되는 누적 이동 시간 (10분) |
+
+MOVING 진입은 **밝기 변화 AND 걸음 증가**. 걸음 수 권한이 없으면 걸음 조건을 끄고 밝기만으로 판정하며, 울림 화면에 표시한다.
 
 ---
 
