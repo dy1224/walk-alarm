@@ -236,7 +236,7 @@ final class AlarmScheduler {
         do {
             _ = try await AlarmManager.shared.schedule(
                 id: id,
-                configuration: Self.makeConfiguration(id: id, schedule: schedule, title: "산책 갈 시간이에요")
+                configuration: Self.makeConfiguration(id: id, schedule: schedule, title: "일어날 시간이에요")
             )
             dailyID = id
             defaults.set(signature, forKey: Key.dailySignature)
@@ -292,7 +292,7 @@ final class AlarmScheduler {
             do {
                 _ = try await AlarmManager.shared.schedule(
                     id: id,
-                    configuration: Self.makeConfiguration(id: id, schedule: .fixed(fireDate), title: "아직 산책 전이에요")
+                    configuration: Self.makeConfiguration(id: id, schedule: .fixed(fireDate), title: "아직 미션이 남았어요")
                 )
                 ids.append(id)
                 AppLogger.shared.debug(

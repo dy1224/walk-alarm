@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 울림 화면. 울림 세션(RINGING·MOVING·GRACE·DISMISSED) 동안 전체 화면을 덮는다.
+/// 울림 화면. 울림 세션(RINGING·MOVING·GRACE·WRITING·DISMISSED) 동안 전체 화면을 덮는다.
 ///
 /// 흐린 카메라 프리뷰 위에 Night → Dawn 그라데이션을 깔고, 누적 이동 시간 비율만큼 밝힌다.
 /// 가운데는 남은 시간(New York 세리프)과 실시간 Bv로 출렁이는 빛의 선.
@@ -44,9 +44,14 @@ struct RingingView: View {
                 .padding(.bottom, 12)
             }
 
+            if machine.state == .writing {
+                WritingView()
+            }
+
             if machine.state == .dismissed {
                 DawnBloom(
-                    movingSeconds: machine.movingSeconds,
+                    movingSeconds: machine.requiresWalk ? machine.movingSeconds : nil,
+                    task: DailyTaskStore.shared.todayText,
                     file: machine.sessionFile,
                     reduceMotion: reduceMotion
                 ) {
@@ -133,6 +138,7 @@ struct RingingView: View {
 
     private var stateTitle: String {
         switch machine.state {
+        case .writing: "할 일 적는 중"
         case .ringing: "울리는 중"
         case .moving: "걷는 중"
         case .grace: "잠깐 멈춤"
@@ -144,6 +150,8 @@ struct RingingView: View {
     private var stateSubtitle: String {
         let v = params.values
         switch machine.state {
+        case .ringing where machine.canArrive:
+            return "오늘 꼭 할 일 하나를 적으면 알람이 꺼져요."
         case .ringing:
             return "폰을 들고 걸으면 소리가 멈춰요. 카메라가 바깥을 보게 들어 주세요."
         case .moving:
@@ -160,7 +168,7 @@ struct RingingView: View {
         if let problem = machine.cameraProblem {
             out.append(problem)
         }
-        if !machine.stepsRequired {
+        if machine.requiresWalk, !machine.stepsRequired {
             switch steps.status {
             case .notDetermined:
                 out.append("걸음 수 권한을 아직 받지 못해 밝기만으로 판정해요.")
@@ -176,7 +184,20 @@ struct RingingView: View {
 
     // MARK: - 남은 시간
 
+    @ViewBuilder
     private func timeBlock(_ fg: Color) -> some View {
+        if machine.requiresWalk {
+            walkTimeBlock(fg)
+        } else {
+            Text("오늘 꼭 할 일은?")
+                .font(Theme.display(44))
+                .foregroundStyle(fg)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func walkTimeBlock(_ fg: Color) -> some View {
         VStack(spacing: 6) {
             Text(AlarmStateMachine.clock(machine.remainingSeconds.rounded(.up)))
                 .font(Theme.display(104))
@@ -197,7 +218,9 @@ struct RingingView: View {
     /// "잠깐 멈춤" 안내 한 줄. GRACE 중에는 남은 유예 시간.
     private func hint(_ fg: Color) -> some View {
         let text: String
-        if machine.state == .grace {
+        if !machine.requiresWalk {
+            text = "적는 동안에는 소리가 멈춰요"
+        } else if machine.state == .grace {
             text = "잠깐 멈춤 · \(Int(machine.graceRemaining.rounded(.up)))초 남음 · 그동안 시간은 쌓이지 않아요"
         } else {
             text = "화면을 두드리면 \(Int(params.values.tapGraceSec))초 동안 소리를 멈춰요 · 그동안 시간은 쌓이지 않아요"
@@ -215,7 +238,7 @@ struct RingingView: View {
             machine.arrive()
         } label: {
             VStack(spacing: 3) {
-                Text("도착했어요")
+                Text(machine.requiresWalk && !machine.hasArrived ? "도착했어요" : "할 일 적기")
                     .font(Theme.body)
                 Text(arriveCaption)
                     .font(Theme.label)
@@ -231,17 +254,27 @@ struct RingingView: View {
     }
 
     private var arriveCaption: String {
+        if machine.canArrive {
+            return "오늘 꼭 할 일 하나를 적으면 꺼져요"
+        }
         if !machine.isUnlocked {
             return "\(AlarmStateMachine.clock(machine.remainingSeconds.rounded(.up))) 더 걸으면 눌러져요"
         }
         if machine.state == .ringing {
             return "걸으면서 누르거나, 화면을 두드린 뒤 눌러 주세요"
         }
-        return "눌러서 알람 끄기"
+        return ""
     }
 
     /// 판정 근거를 작게. 실기기 테스트 때 화면만 보고 확인할 수 있게 한다.
+    @ViewBuilder
     private func readout(_ fg: Color) -> some View {
+        if machine.requiresWalk {
+            walkReadout(fg)
+        }
+    }
+
+    private func walkReadout(_ fg: Color) -> some View {
         let v = params.values
         let bv = machine.currentBv.map { String(format: "%.1f", $0) } ?? "–"
         let stepText = machine.stepsRequired ? "\(machine.stepsInWindow)/\(v.minSteps)" : "끔"
@@ -261,10 +294,10 @@ struct RingingView: View {
         switch (old, new) {
         case (_, .moving):
             return .impact(weight: .light)
-        case (.moving, .ringing), (.grace, .ringing):
+        case (.moving, .ringing), (.grace, .ringing), (.writing, .ringing):
             // 가장 강한 알림 햅틱.
             return .error
-        case (_, .grace):
+        case (_, .grace), (_, .writing):
             return .impact(weight: .light)
         case (_, .dismissed):
             return .success
@@ -277,7 +310,9 @@ struct RingingView: View {
 /// 해제 성공: Dawn이 "도착했어요" 버튼 자리에서 화면 전체로 번진다.
 private struct DawnBloom: View {
 
-    let movingSeconds: Double
+    /// 산책 없는 미션이면 nil.
+    let movingSeconds: Double?
+    let task: String?
     let file: URL?
     let reduceMotion: Bool
     let onClose: () -> Void
@@ -305,9 +340,21 @@ private struct DawnBloom: View {
                     Text("좋은 아침이에요")
                         .font(Theme.display(44))
                         .foregroundStyle(Theme.night)
-                    Text("오늘 \(AlarmStateMachine.clock(movingSeconds)) 걸었어요")
-                        .font(Theme.body)
-                        .foregroundStyle(Theme.night.opacity(0.7))
+                    if let task {
+                        Text("오늘 꼭 할 일")
+                            .font(Theme.label)
+                            .foregroundStyle(Theme.night.opacity(0.7))
+                        Text(task)
+                            .font(.title3)
+                            .foregroundStyle(Theme.night)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+                    if let movingSeconds {
+                        Text("오늘 \(AlarmStateMachine.clock(movingSeconds)) 걸었어요")
+                            .font(Theme.body)
+                            .foregroundStyle(Theme.night.opacity(0.7))
+                    }
                     Spacer()
                     VStack(spacing: 10) {
                         if let file {

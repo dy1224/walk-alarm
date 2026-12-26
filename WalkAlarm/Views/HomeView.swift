@@ -8,6 +8,8 @@ struct HomeView: View {
     @State private var settings = AlarmSettings.shared
     @State private var scheduler = AlarmScheduler.shared
     @State private var params = DetectionSettings.shared
+    @State private var mission = MissionSettings.shared
+    @State private var tasks = DailyTaskStore.shared
     @State private var isPickerOpen = false
     @Environment(\.openURL) private var openURL
 
@@ -16,18 +18,23 @@ struct HomeView: View {
             Theme.nightBackground
                 .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 32) {
-                header
-                timeDisplay
-                enableCard
-                if let started = scheduler.lastMissionStart {
-                    missionCard(started)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    header
+                    timeDisplay
+                    if let task = tasks.todayText {
+                        taskCard(task)
+                    }
+                    enableCard
+                    walkCard
+                    if let started = scheduler.lastMissionStart {
+                        missionCard(started)
+                    }
+                    statusCard
                 }
-                statusCard
-                Spacer(minLength: 0)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 28)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 28)
         }
         .sheet(isPresented: $isPickerOpen) {
             TimePickerSheet(settings: settings)
@@ -41,7 +48,7 @@ struct HomeView: View {
             Text("산책 알람")
                 .font(Theme.title)
                 .foregroundStyle(Theme.ink)
-            Text("걸어야 멈추는 알람")
+            Text(mission.requiresWalk ? "걷고, 오늘 할 일을 적어야 꺼지는 알람" : "오늘 할 일을 적어야 꺼지는 알람")
                 .font(Theme.label)
                 .foregroundStyle(Theme.inkSoft)
         }
@@ -73,6 +80,39 @@ struct HomeView: View {
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
                     Text("매일 \(settings.timeText)")
+                        .font(Theme.label)
+                        .foregroundStyle(Theme.inkSoft)
+                }
+            }
+            .tint(Theme.dawnWarm)
+        }
+    }
+
+    private func taskCard(_ task: String) -> some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("오늘 꼭 할 일")
+                    .font(Theme.label)
+                    .foregroundStyle(Theme.inkSoft)
+                Text(task)
+                    .font(Theme.title)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var walkCard: some View {
+        GlassCard {
+            Toggle(isOn: Binding(
+                get: { mission.requiresWalk },
+                set: { mission.setRequiresWalk($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("산책하고 적기")
+                        .font(Theme.body)
+                        .foregroundStyle(Theme.ink)
+                    Text(mission.requiresWalk ? "\(unlockText) 걸은 뒤 할 일을 적어요" : "걷지 않고 할 일만 적어요")
                         .font(Theme.label)
                         .foregroundStyle(Theme.inkSoft)
                 }
@@ -150,10 +190,12 @@ struct HomeView: View {
         } else {
             GlassCard(cornerRadius: 20, padding: 18) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("걸어야 멈춰요")
+                    Text(mission.requiresWalk ? "걷고 적어야 꺼져요" : "적어야 꺼져요")
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
-                    Text("알람이 울리면 폰을 들고 밖으로 나가세요. 걷는 동안만 소리가 멈추고, 모두 \(unlockText) 걸으면 '도착했어요'로 끌 수 있어요.")
+                    Text(mission.requiresWalk
+                         ? "알람이 울리면 폰을 들고 밖으로 나가세요. 걷는 동안만 소리가 멈추고, 모두 \(unlockText) 걸으면 '도착했어요'를 누르고 오늘 꼭 할 일 하나를 적어 끌 수 있어요."
+                         : "알람이 울리면 오늘 꼭 할 일 하나를 적어 끌 수 있어요. 적는 동안에는 소리가 멈춰요.")
                         .font(Theme.label)
                         .foregroundStyle(Theme.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)

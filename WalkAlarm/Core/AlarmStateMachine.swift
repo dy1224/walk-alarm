@@ -9,16 +9,20 @@ import UIKit
 /// ```
 /// IDLE → (알람 시각) → RINGING
 /// RINGING → (밝기 연속 변화 + 걸음 증가) → MOVING
-/// MOVING → (변화 없음 / 앱 이탈) → RINGING
+/// MOVING → (밝기 변화 없음 / 걸음 없음 / 앱 이탈) → RINGING
 /// RINGING·MOVING → (화면 두드림) → GRACE
 /// GRACE → (TAP_GRACE_SEC 경과) → RINGING
 /// GRACE → (다시 이동 시작) → MOVING
-/// MOVING·GRACE → (도착했어요 버튼, 누적 ≥ UNLOCK_SEC) → DISMISSED
+/// MOVING·GRACE → (도착했어요 버튼, 누적 ≥ UNLOCK_SEC) → WRITING
+/// WRITING → (오늘 꼭 할 일을 적음) → DISMISSED
+/// WRITING → (입력 없이 WRITING_IDLE_SEC 경과 / 앱 이탈) → RINGING
 /// ```
 ///
 /// - MOVING에서만 소리가 멈추고 누적 이동 시간이 쌓인다.
 /// - GRACE는 소리만 멈추고 누적은 쌓지 않는다(엘리베이터·신호등용).
 /// - 앱을 벗어나면 카메라가 멈추므로 바로 RINGING으로 돌아가 계속 울린다.
+/// - WRITING은 소리를 멈춘다. 한 번 도착했으면 다시 울려도 더 걷지 않고 바로 WRITING으로 돌아갈 수 있다.
+/// - 산책을 끈 설정(`MissionSettings.requiresWalk == false`)이면 RINGING에서 바로 WRITING으로 간다.
 /// - DISMISSED에서 남은 연쇄 알람을 모두 취소한다(`AlarmScheduler.finishSession()`).
 ///
 /// 1초마다 카메라가 모은 프레임의 Bv 평균으로 판정한다(3단계 `BrightnessModel`과 같은 방식).
@@ -29,10 +33,13 @@ final class AlarmStateMachine {
     static let shared = AlarmStateMachine()
 
     enum State: String, Equatable, Sendable {
-        case idle, ringing, moving, grace, dismissed
+        case idle, ringing, moving, grace, writing, dismissed
 
         var name: String { rawValue.uppercased() }
     }
+
+    /// 할 일을 적다가 이만큼 입력이 없으면 다시 울린다 (초).
+    static let writingIdleSec: Double = 60
 
     // MARK: - 화면에 보이는 값
 
@@ -44,6 +51,13 @@ final class AlarmStateMachine {
     /// 누적 이동 시간 (MOVING에서만 쌓인다).
     private(set) var movingSeconds: Double = 0
     private(set) var graceRemaining: Double = 0
+    /// 이번 세션에 산책이 필요한지. 세션을 시작할 때 정하고 도중에 바꾸지 않는다.
+    private(set) var requiresWalk = true
+    /// 이번 세션에서 "도착했어요"를 눌렀는지.
+    private(set) var hasArrived = false
+    /// 적고 있는 할 일. 다시 울려도 남겨 둔다.
+    private(set) var draft = ""
+    private(set) var writingRemaining: Double = 0
     private(set) var changesInWindow = 0
     private(set) var stepsInWindow = 0
     private(set) var stillSeconds: Double = 0
@@ -66,8 +80,12 @@ final class AlarmStateMachine {
     @ObservationIgnored private var lastChangeAt: Date?
     @ObservationIgnored private var stateEnteredAt = Date()
     @ObservationIgnored private var graceStartedAt: Date?
+    @ObservationIgnored private var lastInputAt: Date?
     @ObservationIgnored private var lastTickAt = Date()
     @ObservationIgnored private var stepSamples: [(date: Date, steps: Int)] = []
+    @ObservationIgnored private var previousTotalSteps = 0
+    /// 걸음 수가 마지막으로 늘어난 시각.
+    @ObservationIgnored private var lastStepAt: Date?
     @ObservationIgnored private var pendingEvents: [String] = []
     @ObservationIgnored private var isSceneActive = true
     @ObservationIgnored private var unlockLogged = false
@@ -81,7 +99,7 @@ final class AlarmStateMachine {
 
     // MARK: - 파생 값
 
-    var isInSession: Bool { state == .ringing || state == .moving || state == .grace }
+    var isInSession: Bool { state != .idle && state != .dismissed }
     /// 울림 화면을 덮어 보여 줄지.
     var isPresented: Bool { state != .idle }
 
@@ -91,8 +109,14 @@ final class AlarmStateMachine {
     var progress: Double { min(movingSeconds / unlockSec, 1) }
     var remainingSeconds: Double { max(unlockSec - movingSeconds, 0) }
     var isUnlocked: Bool { movingSeconds >= unlockSec }
-    /// "도착했어요"를 누를 수 있는지. 누적이 차도 MOVING·GRACE에서만 해제된다.
-    var canArrive: Bool { isUnlocked && (state == .moving || state == .grace) }
+    /// 할 일 적기로 넘어갈 수 있는지. 누적이 차도 처음에는 MOVING·GRACE에서만 넘어간다.
+    var canArrive: Bool {
+        switch state {
+        case .ringing: !requiresWalk || hasArrived
+        case .moving, .grace: !requiresWalk || isUnlocked
+        default: false
+        }
+    }
     /// 걸음 조건을 쓰는지. 권한이 없으면 밝기만으로 판정한다.
     var stepsRequired: Bool { StepCounter.shared.isUsable }
 
@@ -117,9 +141,14 @@ final class AlarmStateMachine {
         dismissedAt = nil
         movingSeconds = 0
         graceRemaining = 0
+        requiresWalk = MissionSettings.shared.requiresWalk
+        hasArrived = false
+        draft = ""
+        writingRemaining = 0
         currentBv = nil
         recentBv = []
         previousBv = nil
+        previousTotalSteps = 0
         cameraProblem = nil
         unlockLogged = false
         stepBlockLogged = false
@@ -129,7 +158,7 @@ final class AlarmStateMachine {
         sessionFile = recorder.begin(at: now, reason: reason)
 
         AppLogger.shared.info(
-            "울림 세션 시작 · \(reason) · \(params.summary) · 걸음 권한 \(StepCounter.shared.status.text)",
+            "울림 세션 시작 · \(reason) · \(requiresWalk ? "산책 + 할 일" : "할 일만") · \(params.summary) · 걸음 권한 \(StepCounter.shared.status.text)",
             category: "machine"
         )
         transition(to: .ringing, reason: reason)
@@ -152,6 +181,8 @@ final class AlarmStateMachine {
 
     /// 화면 아무 곳이나 두드림. RINGING·MOVING → GRACE.
     func tap() {
+        // 산책 없는 미션은 바로 적고 끌 수 있으므로 소리 미루기를 두지 않는다.
+        guard requiresWalk else { return }
         switch state {
         case .ringing, .moving:
             AppLogger.shared.state("화면 두드림 · \(state.name)", category: "machine")
@@ -165,7 +196,7 @@ final class AlarmStateMachine {
         }
     }
 
-    /// "도착했어요" 버튼. MOVING·GRACE에서 누적 ≥ UNLOCK_SEC이면 DISMISSED.
+    /// "도착했어요" 버튼. 할 일 적기(WRITING)로 넘어간다.
     func arrive() {
         guard canArrive else {
             AppLogger.shared.warn(
@@ -175,7 +206,31 @@ final class AlarmStateMachine {
             return
         }
         pendingEvents.append("arrive")
-        transition(to: .dismissed, reason: "도착했어요")
+        hasArrived = true
+        transition(to: .writing, reason: requiresWalk ? "도착했어요" : "할 일 적기")
+    }
+
+    /// 할 일 입력이 바뀌었다. 실제로 내용이 바뀔 때만 제한 시간을 다시 센다.
+    func updateDraft(_ text: String) {
+        guard state == .writing, text != draft else { return }
+        draft = text
+        lastInputAt = Date()
+        writingRemaining = Self.writingIdleSec
+    }
+
+    /// 할 일을 저장하고 알람을 끈다. WRITING → DISMISSED.
+    /// - Returns: 끌 수 없는 이유. 저장했으면 nil.
+    func submitTask() -> String? {
+        guard state == .writing else { return nil }
+        if let problem = DailyTaskStore.problem(with: draft) {
+            AppLogger.shared.info("할 일 다시 적기 · \(problem)", category: "machine")
+            pendingEvents.append("task-rejected")
+            return problem
+        }
+        DailyTaskStore.shared.save(draft, at: Date())
+        // 로그와 CSV에는 내용 대신 글자 수만 남긴다.
+        transition(to: .dismissed, reason: "할 일 적음 \(DailyTaskStore.trimmed(draft).count)자")
+        return nil
     }
 
     /// 해제 화면을 닫는다. DISMISSED → IDLE.
@@ -191,7 +246,7 @@ final class AlarmStateMachine {
         case .background:
             previousBv = nil
             pendingEvents.append("background")
-            if state == .moving || state == .grace {
+            if state == .moving || state == .grace || state == .writing {
                 transition(to: .ringing, reason: "앱 이탈")
             } else {
                 AppLogger.shared.state("앱 이탈 · 계속 울림", category: "machine")
@@ -230,9 +285,10 @@ final class AlarmStateMachine {
     private static func isAllowed(_ from: State, _ to: State) -> Bool {
         switch (from, to) {
         case (.idle, .ringing),
-             (.ringing, .moving), (.ringing, .grace),
-             (.moving, .ringing), (.moving, .grace), (.moving, .dismissed),
-             (.grace, .ringing), (.grace, .moving), (.grace, .dismissed),
+             (.ringing, .moving), (.ringing, .grace), (.ringing, .writing),
+             (.moving, .ringing), (.moving, .grace), (.moving, .writing),
+             (.grace, .ringing), (.grace, .moving), (.grace, .writing),
+             (.writing, .ringing), (.writing, .dismissed),
              (.dismissed, .idle):
             return true
         default:
@@ -269,6 +325,10 @@ final class AlarmStateMachine {
             graceRemaining = params.tapGraceSec
             // 다시 이동했다고 보려면 두드린 뒤의 새 변화·걸음이 있어야 한다.
             resetWindow()
+        case .writing:
+            sound.silence()
+            lastInputAt = now
+            writingRemaining = Self.writingIdleSec
         case .dismissed:
             dismissedAt = now
             endSession(at: now)
@@ -312,6 +372,8 @@ final class AlarmStateMachine {
         stillSeconds = now.timeIntervalSince(lastChangeAt ?? stateEnteredAt)
 
         let totalSteps = StepCounter.shared.steps
+        if totalSteps > previousTotalSteps { lastStepAt = now }
+        previousTotalSteps = totalSteps
         stepSamples.append((now, totalSteps))
         stepSamples.removeAll { now.timeIntervalSince($0.date) > p.windowSec }
         stepsInWindow = max(totalSteps - (stepSamples.first?.steps ?? totalSteps), 0)
@@ -322,6 +384,7 @@ final class AlarmStateMachine {
 
         switch state {
         case .ringing:
+            if !requiresWalk { break }
             if movementDetected {
                 transition(to: .moving, reason: "밝기 변화 \(changesInWindow)회 + 걸음 \(stepsRequired ? "\(stepsInWindow)" : "조건 꺼짐")")
             } else {
@@ -344,6 +407,12 @@ final class AlarmStateMachine {
             }
             if stillSeconds >= p.stillSec {
                 transition(to: .ringing, reason: "변화 없음 \(Int(stillSeconds))초")
+            } else if stepsRequired {
+                // 이동을 시작한 뒤 서서 렌즈만 가렸다 떼는 경우를 막는다.
+                let stepStill = now.timeIntervalSince(lastStepAt ?? stateEnteredAt)
+                if stepStill >= p.stillSec {
+                    transition(to: .ringing, reason: "걸음 없음 \(Int(stepStill))초")
+                }
             }
 
         case .grace:
@@ -355,6 +424,13 @@ final class AlarmStateMachine {
                 transition(to: .moving, reason: "다시 이동 · 밝기 변화 \(changesInWindow)회 + 걸음 \(stepsRequired ? "\(stepsInWindow)" : "조건 꺼짐")")
             } else {
                 logStepBlockIfNeeded(brightnessOK: brightnessOK, stepsOK: stepsOK)
+            }
+
+        case .writing:
+            let idle = now.timeIntervalSince(lastInputAt ?? now)
+            writingRemaining = max(Self.writingIdleSec - idle, 0)
+            if writingRemaining <= 0 {
+                transition(to: .ringing, reason: "할 일 입력 없음 \(Int(idle))초")
             }
 
         default:
@@ -385,6 +461,7 @@ final class AlarmStateMachine {
         changeTimes = []
         lastChangeAt = nil
         stepSamples = []
+        lastStepAt = nil
         changesInWindow = 0
         stepsInWindow = 0
         stillSeconds = 0
@@ -413,7 +490,7 @@ final class AlarmStateMachine {
     // MARK: - 카메라 / 끝
 
     private func startCamera() async {
-        guard isInSession else { return }
+        guard isInSession, requiresWalk else { return }
         let granted: Bool
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
