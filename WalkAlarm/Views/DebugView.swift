@@ -249,14 +249,15 @@ struct DebugView: View {
                     InfoRow(label: "누적 이동", value: AlarmStateMachine.clock(machine.movingSeconds))
                 }
                 InfoRow(label: "걸음 수 권한", value: steps.status.text)
+                InfoRow(label: "위치 권한 (GPS)", value: LocationTracker.shared.status.text)
                 if !steps.isUsable {
-                    Text("걸음 수를 쓸 수 없으면 밝기만으로 판정해요. 울림 화면에도 표시돼요.")
+                    Text("걸음 수를 쓸 수 없으면 밝기 쪽은 걸음 없이 판정해요. 울림 화면에도 표시돼요.")
                         .font(Theme.label)
                         .foregroundStyle(Theme.dawnWarm)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Text("알람 없이 바로 울림 화면을 띄워 판정을 시험해요. 끄려면 UNLOCK_SEC만큼 걸어야 하니, 빨리 보려면 아래에서 UNLOCK_SEC를 줄여 두세요. 연쇄 알람은 건드리지 않아요.")
+                Text("알람 없이 바로 울림 화면을 띄워 판정을 시험해요. 끄려면 UNLOCK_SEC만큼 걸어야 하니, 빨리 보려면 아래에서 UNLOCK_SEC를 줄여 두세요. 연쇄 알람은 없지만, 앱을 강제로 끄면 30초 안에 다시 울려요.")
                     .font(Theme.label)
                     .foregroundStyle(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
@@ -290,7 +291,7 @@ struct DebugView: View {
                            range: 0...30, unit: "걸음")
                 doubleStepper("STILL_SEC", "다시 울리기까지 무변화 시간", value: $params.values.stillSec,
                               range: 5...60, step: 1, format: "%.0f초")
-                doubleStepper("TAP_GRACE_SEC", "두드리면 소리를 미루는 시간", value: $params.values.tapGraceSec,
+                doubleStepper("TAP_GRACE_SEC", "멈춤 버튼으로 소리를 미루는 시간", value: $params.values.tapGraceSec,
                               range: 10...300, step: 10, format: "%.0f초")
                 doubleStepper("UNLOCK_SEC", "도착했어요가 켜지는 누적 이동", value: $params.values.unlockSec,
                               range: 30...3600, step: 30, format: "%.0f초")
@@ -390,7 +391,7 @@ struct DebugView: View {
                     .foregroundStyle(Theme.signal)
                     .disabled(machine.isInSession)
                 }
-                Text("울림 세션마다 1초 한 줄: 상태, Bv, 변화 횟수, 걸음, 누적 이동, 유예, 앱 상태, 볼륨, 사건(전환·두드림·앱 이탈).")
+                Text("울림 세션마다 1초 한 줄: 상태, Bv, 변화 횟수, 걸음, 누적 이동, 유예, 앱 상태, 볼륨, 사건(전환·멈춤 버튼·앱 이탈), GPS 속력·거리.")
                     .font(Theme.label)
                     .foregroundStyle(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)

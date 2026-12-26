@@ -12,6 +12,8 @@ struct WalkAlarmMetadata: AlarmMetadata {}
 /// - 연쇄 알람: 다음 알람 시각 + 2분 간격 15개 (한 번씩 울리는 고정 알람).
 ///   "미션 시작"을 거치지 않고 시스템 알람이 꺼질 수 있으므로 미리 예약해 두는 것이 유일한 안전망이다.
 ///   울림 세션이 DISMISSED가 될 때만 남은 연쇄 알람을 취소하고, 다음 알람 시각의 연쇄 알람을 다시 예약한다.
+/// - 감시 알람: 울림 세션 중 앱이 강제 종료되면 앱 안의 소리도 끊긴다. 세션 동안 30초 뒤 알람을 걸어 두고
+///   15초마다 뒤로 미룬다. 앱이 꺼지면 미룰 수 없으므로 시스템이 그 알람을 울린다.
 /// - 디버그용 "1분 뒤 테스트 알람" (+ 테스트 연쇄 알람 15개).
 ///
 /// 시스템 알람 화면에는 "미션 시작" 버튼 하나만 둔다. AlarmKit은 멈춤 버튼을 꼭 요구하므로
@@ -60,6 +62,12 @@ final class AlarmScheduler {
     nonisolated static let chainCount = 15
     nonisolated static let chainInterval: TimeInterval = 120
 
+    /// 앱이 꺼진 뒤 감시 알람이 울리기까지의 최대 시간 (초).
+    nonisolated static let guardDelay: TimeInterval = 30
+    nonisolated static let guardRenewInterval: TimeInterval = 15
+    /// 앱을 다시 열었을 때 끝내지 않은 세션으로 볼 시간 (초).
+    nonisolated static let unfinishedWindow: TimeInterval = 1800
+
     private(set) var authorization: Authorization = .notDetermined
     private(set) var entries: [Entry] = []
     private(set) var lastError: String?
@@ -71,12 +79,19 @@ final class AlarmScheduler {
     @ObservationIgnored private var updatesTask: Task<Void, Never>?
     @ObservationIgnored private var syncChain: Task<Void, Never>?
     @ObservationIgnored private var lastStates: [UUID: String] = [:]
+    @ObservationIgnored private var guardIDs: [UUID] = []
+    @ObservationIgnored private var retiredGuardIDs: Set<UUID> = []
+    @ObservationIgnored private var nextGuardRenewal = Date.distantPast
+    @ObservationIgnored private var isRenewingGuard = false
+    @ObservationIgnored private var guardFailureLogged = false
 
     private enum Key {
         static let dailyID = "alarmkit.dailyID"
         static let dailySignature = "alarmkit.dailySignature"
         static let testID = "alarmkit.testID"
         static let chains = "alarmkit.chains"
+        static let guardIDs = "alarmkit.guardIDs"
+        static let guardRenewedAt = "alarmkit.guardRenewedAt"
     }
 
     private static let everyDay: [Locale.Weekday] = [
@@ -88,6 +103,7 @@ final class AlarmScheduler {
            let saved = try? JSONDecoder().decode([Chain].self, from: data) {
             chains = saved
         }
+        guardIDs = (defaults.stringArray(forKey: Key.guardIDs) ?? []).compactMap(UUID.init(uuidString:))
     }
 
     // MARK: - 상태
@@ -350,6 +366,8 @@ final class AlarmScheduler {
     /// 다음 알람 시각의 묶음은 그대로 두고, 없으면 새로 예약한다.
     func finishSession() {
         stopAllAlerting(pressed: "")
+        cancelGuards(guardIDs)
+        nextGuardRenewal = .distantPast
         let now = Date()
         let started = chains.filter { $0.base <= now }
         if started.isEmpty {
@@ -363,6 +381,77 @@ final class AlarmScheduler {
             }
         }
         requestSync()
+    }
+
+    // MARK: - 감시 알람
+
+    /// 끝내지 않은 울림 세션이 남아 있는지. 앱이 강제 종료된 뒤 다시 열렸을 때 바로 이어 울리기 위해 쓴다.
+    var hasUnfinishedSession: Bool {
+        guard !guardIDs.isEmpty,
+              let renewed = defaults.object(forKey: Key.guardRenewedAt) as? Date else { return false }
+        return Date().timeIntervalSince(renewed) < Self.unfinishedWindow
+    }
+
+    /// 울림 세션 동안 1초마다 불린다. 15초마다 감시 알람을 30초 뒤로 다시 건다.
+    func keepGuardAlive(force: Bool = false) {
+        let now = Date()
+        guard authorization == .authorized, !isRenewingGuard, force || now >= nextGuardRenewal else { return }
+        isRenewingGuard = true
+        nextGuardRenewal = now.addingTimeInterval(Self.guardRenewInterval)
+        Task {
+            await renewGuard()
+            isRenewingGuard = false
+        }
+    }
+
+    private func renewGuard() async {
+        let previous = guardIDs
+        let id = UUID()
+        // 예약 도중 앱이 꺼져도 다음 실행 때 찾을 수 있도록 먼저 적어 둔다.
+        guardIDs.append(id)
+        saveGuards()
+        do {
+            _ = try await AlarmManager.shared.schedule(
+                id: id,
+                configuration: Self.makeConfiguration(
+                    id: id,
+                    schedule: .fixed(Date().addingTimeInterval(Self.guardDelay)),
+                    title: "아직 알람이 끝나지 않았어요"
+                )
+            )
+            guardFailureLogged = false
+        } catch {
+            // 이전 감시 알람은 그대로 둔다.
+            guardIDs.removeAll { $0 == id }
+            saveGuards()
+            if !guardFailureLogged {
+                guardFailureLogged = true
+                AppLogger.shared.error("감시 알람 예약 실패 · \(error)", category: "alarm")
+            }
+            return
+        }
+        guard AlarmStateMachine.shared.isInSession else {
+            // 예약하는 사이에 해제됐다.
+            cancelGuards([id])
+            return
+        }
+        defaults.set(Date(), forKey: Key.guardRenewedAt)
+        // 새 알람이 걸린 뒤에 이전 것을 지워 빈틈을 만들지 않는다.
+        cancelGuards(previous)
+    }
+
+    private func cancelGuards(_ ids: [UUID]) {
+        for id in ids {
+            retiredGuardIDs.insert(id)
+            // 이미 울렸거나 사라졌으면 오류가 나므로 무시한다.
+            try? AlarmManager.shared.cancel(id: id)
+        }
+        guardIDs.removeAll { ids.contains($0) }
+        saveGuards()
+    }
+
+    private func saveGuards() {
+        defaults.set(guardIDs.map(\.uuidString), forKey: Key.guardIDs)
     }
 
     // MARK: - 테스트 알람
@@ -400,7 +489,7 @@ final class AlarmScheduler {
             cancelChain(chain, reason: "테스트 취소")
         }
         refreshAlarms()
-        let keep = Set(chains.flatMap(\.ids) + [dailyID].compactMap { $0 })
+        let keep = Set(chains.flatMap(\.ids) + guardIDs + [dailyID].compactMap { $0 })
         for entry in entries where !keep.contains(entry.id) {
             do {
                 try AlarmManager.shared.cancel(id: entry.id)
@@ -476,6 +565,7 @@ final class AlarmScheduler {
             }
         }
         if id == testID { return "테스트" }
+        if guardIDs.contains(id) || retiredGuardIDs.contains(id) { return "감시" }
         return "기타"
     }
 
@@ -490,7 +580,10 @@ final class AlarmScheduler {
             let state = Self.describe(alarm.state)
             next[alarm.id] = state
             if lastStates[alarm.id] != state {
-                AppLogger.shared.state("알람 상태 · \(label) · \(Self.short(alarm.id)) · \(state)", category: "alarm")
+                // 감시 알람은 15초마다 새로 걸리므로 울릴 때만 남긴다.
+                if label != "감시" || state == "alerting" {
+                    AppLogger.shared.state("알람 상태 · \(label) · \(Self.short(alarm.id)) · \(state)", category: "alarm")
+                }
                 if state == "alerting" {
                     newlyAlerting.append((alarm.id, label))
                 }
@@ -503,7 +596,7 @@ final class AlarmScheduler {
             ))
         }
         entries = list
-        for id in lastStates.keys where next[id] == nil {
+        for id in lastStates.keys where next[id] == nil && !retiredGuardIDs.contains(id) {
             AppLogger.shared.state("알람 목록에서 빠짐 · \(Self.short(id))", category: "alarm")
         }
         lastStates = next

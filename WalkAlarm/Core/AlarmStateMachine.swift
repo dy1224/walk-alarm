@@ -8,13 +8,14 @@ import UIKit
 ///
 /// ```
 /// IDLE → (알람 시각) → RINGING
-/// RINGING → (밝기 연속 변화 + 걸음 증가) → MOVING
-/// MOVING → (밝기 변화 없음 / 걸음 없음 / 앱 이탈) → RINGING
-/// RINGING·MOVING → (화면 두드림) → GRACE
+/// RINGING → (GPS 이동 또는 [밝기 연속 변화 + 걸음 증가]) → MOVING
+/// MOVING → (GPS 이동도 없고 [밝기 변화 + 걸음]도 없음 / 앱 이탈) → RINGING
+/// RINGING·MOVING → (30초 멈춤 버튼) → GRACE
 /// GRACE → (TAP_GRACE_SEC 경과) → RINGING
 /// GRACE → (다시 이동 시작) → MOVING
 /// MOVING·GRACE → (도착했어요 버튼, 누적 ≥ UNLOCK_SEC) → WRITING
 /// WRITING → (오늘 꼭 할 일을 적음) → DISMISSED
+/// RINGING·MOVING·GRACE → (비상 종료: 이유 + 문장) → DISMISSED
 /// WRITING → (입력 없이 WRITING_IDLE_SEC 경과 / 앱 이탈) → RINGING
 /// ```
 ///
@@ -40,6 +41,8 @@ final class AlarmStateMachine {
 
     /// 할 일을 적다가 이만큼 입력이 없으면 다시 울린다 (초).
     static let writingIdleSec: Double = 60
+    /// 앱이 화면에 있는데 이만큼 밝기를 못 읽으면 카메라 문제로 본다 (초).
+    static let cameraStallSec: Double = 20
 
     // MARK: - 화면에 보이는 값
 
@@ -58,9 +61,14 @@ final class AlarmStateMachine {
     /// 적고 있는 할 일. 다시 울려도 남겨 둔다.
     private(set) var draft = ""
     private(set) var writingRemaining: Double = 0
+    /// 비상 종료로 끝난 세션이면 true.
+    private(set) var endedByEmergency = false
     private(set) var changesInWindow = 0
     private(set) var stepsInWindow = 0
     private(set) var stillSeconds: Double = 0
+    /// GPS가 지금 걷고 있다고 보는지.
+    private(set) var isGpsWalking = false
+    private(set) var hasGpsSignal = false
     private(set) var currentBv: Double?
     /// 빛의 선을 그릴 최근 Bv (최대 30초).
     private(set) var recentBv: [Double] = []
@@ -81,11 +89,15 @@ final class AlarmStateMachine {
     @ObservationIgnored private var stateEnteredAt = Date()
     @ObservationIgnored private var graceStartedAt: Date?
     @ObservationIgnored private var lastInputAt: Date?
+    @ObservationIgnored private var noBvSince: Date?
+    @ObservationIgnored private var isCameraStalled = false
     @ObservationIgnored private var lastTickAt = Date()
     @ObservationIgnored private var stepSamples: [(date: Date, steps: Int)] = []
     @ObservationIgnored private var previousTotalSteps = 0
     /// 걸음 수가 마지막으로 늘어난 시각.
     @ObservationIgnored private var lastStepAt: Date?
+    /// GPS로 걷는다고 본 마지막 시각.
+    @ObservationIgnored private var lastGpsWalkAt: Date?
     @ObservationIgnored private var pendingEvents: [String] = []
     @ObservationIgnored private var isSceneActive = true
     @ObservationIgnored private var unlockLogged = false
@@ -112,11 +124,13 @@ final class AlarmStateMachine {
     /// 할 일 적기로 넘어갈 수 있는지. 누적이 차도 처음에는 MOVING·GRACE에서만 넘어간다.
     var canArrive: Bool {
         switch state {
-        case .ringing: !requiresWalk || hasArrived
-        case .moving, .grace: !requiresWalk || isUnlocked
+        case .ringing: !requiresWalk || hasArrived || isWalkBlocked
+        case .moving, .grace: !requiresWalk || isUnlocked || isWalkBlocked
         default: false
         }
     }
+    /// 카메라도 GPS도 쓸 수 없어 걷는지 알 수 없는지. 이때는 산책 없이 할 일만 적고 끈다.
+    var isWalkBlocked: Bool { requiresWalk && cameraProblem != nil && !LocationTracker.shared.isUsable }
     /// 걸음 조건을 쓰는지. 권한이 없으면 밝기만으로 판정한다.
     var stepsRequired: Bool { StepCounter.shared.isUsable }
 
@@ -145,6 +159,9 @@ final class AlarmStateMachine {
         hasArrived = false
         draft = ""
         writingRemaining = 0
+        endedByEmergency = false
+        noBvSince = nil
+        isCameraStalled = false
         currentBv = nil
         recentBv = []
         previousBv = nil
@@ -162,9 +179,12 @@ final class AlarmStateMachine {
             category: "machine"
         )
         transition(to: .ringing, reason: reason)
+        // 앱이 강제 종료돼도 시스템 알람이 이어서 울리게 한다.
+        AlarmScheduler.shared.keepGuardAlive(force: true)
 
         sound.start()
         StepCounter.shared.start(from: now)
+        if requiresWalk { LocationTracker.shared.start() }
         // 화면이 꺼지면 앱을 벗어난 것이 되어 다시 울린다. 걷는 동안 화면을 켜 둔다.
         UIApplication.shared.isIdleTimerDisabled = true
 
@@ -179,18 +199,18 @@ final class AlarmStateMachine {
         Task { await startCamera() }
     }
 
-    /// 화면 아무 곳이나 두드림. RINGING·MOVING → GRACE.
-    func tap() {
+    /// "30초 멈춤" 버튼. RINGING·MOVING → GRACE.
+    func pause() {
         // 산책 없는 미션은 바로 적고 끌 수 있으므로 소리 미루기를 두지 않는다.
         guard requiresWalk else { return }
         switch state {
         case .ringing, .moving:
-            AppLogger.shared.state("화면 두드림 · \(state.name)", category: "machine")
-            pendingEvents.append("tap")
-            transition(to: .grace, reason: "화면 두드림")
+            AppLogger.shared.state("멈춤 버튼 · \(state.name)", category: "machine")
+            pendingEvents.append("pause")
+            transition(to: .grace, reason: "멈춤 버튼")
         case .grace:
-            AppLogger.shared.debug("유예 중 두드림 · 무시 · 남은 \(Int(graceRemaining.rounded(.up)))초", category: "machine")
-            pendingEvents.append("tap-ignored")
+            AppLogger.shared.debug("유예 중 멈춤 버튼 · 무시 · 남은 \(Int(graceRemaining.rounded(.up)))초", category: "machine")
+            pendingEvents.append("pause-ignored")
         default:
             break
         }
@@ -207,7 +227,7 @@ final class AlarmStateMachine {
         }
         pendingEvents.append("arrive")
         hasArrived = true
-        transition(to: .writing, reason: requiresWalk ? "도착했어요" : "할 일 적기")
+        transition(to: .writing, reason: !requiresWalk ? "할 일 적기" : (isUnlocked ? "도착했어요" : "카메라 문제로 산책 건너뜀"))
     }
 
     /// 할 일 입력이 바뀌었다. 실제로 내용이 바뀔 때만 제한 시간을 다시 센다.
@@ -231,6 +251,18 @@ final class AlarmStateMachine {
         // 로그와 CSV에는 내용 대신 글자 수만 남긴다.
         transition(to: .dismissed, reason: "할 일 적음 \(DailyTaskStore.trimmed(draft).count)자")
         return nil
+    }
+
+    /// 비상 종료. 문장이 맞으면 기록을 남기고 알람을 끈다. RINGING·MOVING·GRACE → DISMISSED.
+    @discardableResult
+    func emergencyStop(reason: EmergencyExitLog.Reason, text: String) -> Bool {
+        guard state == .ringing || state == .moving || state == .grace,
+              EmergencyExitLog.matches(text) else { return false }
+        endedByEmergency = true
+        EmergencyExitLog.shared.add(reason, at: Date())
+        // 이유는 로그와 CSV에 남기지 않는다.
+        transition(to: .dismissed, reason: "비상 종료")
+        return true
     }
 
     /// 해제 화면을 닫는다. DISMISSED → IDLE.
@@ -285,9 +317,9 @@ final class AlarmStateMachine {
     private static func isAllowed(_ from: State, _ to: State) -> Bool {
         switch (from, to) {
         case (.idle, .ringing),
-             (.ringing, .moving), (.ringing, .grace), (.ringing, .writing),
-             (.moving, .ringing), (.moving, .grace), (.moving, .writing),
-             (.grace, .ringing), (.grace, .moving), (.grace, .writing),
+             (.ringing, .moving), (.ringing, .grace), (.ringing, .writing), (.ringing, .dismissed),
+             (.moving, .ringing), (.moving, .grace), (.moving, .writing), (.moving, .dismissed),
+             (.grace, .ringing), (.grace, .moving), (.grace, .writing), (.grace, .dismissed),
              (.writing, .ringing), (.writing, .dismissed),
              (.dismissed, .idle):
             return true
@@ -323,7 +355,7 @@ final class AlarmStateMachine {
             sound.silence()
             graceStartedAt = now
             graceRemaining = params.tapGraceSec
-            // 다시 이동했다고 보려면 두드린 뒤의 새 변화·걸음이 있어야 한다.
+            // 다시 이동했다고 보려면 멈춤을 누른 뒤의 새 변화·걸음이 있어야 한다.
             resetWindow()
         case .writing:
             sound.silence()
@@ -341,6 +373,7 @@ final class AlarmStateMachine {
 
     private func tick() {
         guard isInSession else { return }
+        AlarmScheduler.shared.keepGuardAlive()
         let now = Date()
         let p = params
         let dt = min(max(now.timeIntervalSince(lastTickAt), 0), 2)
@@ -349,6 +382,8 @@ final class AlarmStateMachine {
         // 앱이 화면에 없으면 밝기 데이터가 없는 것으로 본다(= 변화 없음).
         let summary = meter.drain()
         let b = isSceneActive ? summary.meanBv : nil
+
+        watchCamera(hasBv: b != nil, now: now)
 
         var delta: Double?
         var significant = false
@@ -380,13 +415,22 @@ final class AlarmStateMachine {
 
         let brightnessOK = changesInWindow >= p.minChanges
         let stepsOK = !stepsRequired || stepsInWindow >= p.minSteps
-        let movementDetected = brightnessOK && stepsOK
+        // 앱 밖에서는 GPS도 보지 않는다. 앱을 벗어나면 계속 울려야 한다.
+        isGpsWalking = isSceneActive && LocationTracker.shared.isWalking(now: now)
+        hasGpsSignal = isSceneActive && LocationTracker.shared.hasSignal(now: now)
+        if isGpsWalking { lastGpsWalkAt = now }
+        // 둘 중 하나면 산책으로 본다: GPS 이동, 또는 밝기 변화(+ 걸음).
+        let movementDetected = isGpsWalking || (brightnessOK && stepsOK)
+        let movementReason = isGpsWalking
+            ? "GPS 이동"
+            : "밝기 변화 \(changesInWindow)회 + 걸음 \(stepsRequired ? "\(stepsInWindow)" : "조건 꺼짐")"
 
         switch state {
         case .ringing:
             if !requiresWalk { break }
             if movementDetected {
-                transition(to: .moving, reason: "밝기 변화 \(changesInWindow)회 + 걸음 \(stepsRequired ? "\(stepsInWindow)" : "조건 꺼짐")")
+                creditDetectionTime(now: now)
+                transition(to: .moving, reason: movementReason)
             } else {
                 logStepBlockIfNeeded(brightnessOK: brightnessOK, stepsOK: stepsOK)
             }
@@ -405,13 +449,17 @@ final class AlarmStateMachine {
                 AppLogger.shared.state("UNLOCK_SEC 도달 · 도착했어요 활성화 · 누적 \(Self.clock(movingSeconds))", category: "machine")
                 pendingEvents.append("unlocked")
             }
-            if stillSeconds >= p.stillSec {
-                transition(to: .ringing, reason: "변화 없음 \(Int(stillSeconds))초")
-            } else if stepsRequired {
-                // 이동을 시작한 뒤 서서 렌즈만 가렸다 떼는 경우를 막는다.
-                let stepStill = now.timeIntervalSince(lastStepAt ?? stateEnteredAt)
-                if stepStill >= p.stillSec {
-                    transition(to: .ringing, reason: "걸음 없음 \(Int(stepStill))초")
+            // GPS로 이동 중이면 밝기가 고른 야외에서도 이동으로 본다.
+            let gpsStill = lastGpsWalkAt.map { now.timeIntervalSince($0) } ?? .infinity
+            if gpsStill >= p.stillSec {
+                if stillSeconds >= p.stillSec {
+                    transition(to: .ringing, reason: "GPS 이동·밝기 변화 없음 \(Int(stillSeconds))초")
+                } else if stepsRequired {
+                    // 이동을 시작한 뒤 서서 렌즈만 가렸다 떼는 경우를 막는다.
+                    let stepStill = now.timeIntervalSince(lastStepAt ?? stateEnteredAt)
+                    if stepStill >= p.stillSec {
+                        transition(to: .ringing, reason: "GPS 이동·걸음 없음 \(Int(stepStill))초")
+                    }
                 }
             }
 
@@ -421,7 +469,8 @@ final class AlarmStateMachine {
             if graceRemaining <= 0 {
                 transition(to: .ringing, reason: "유예 \(Int(p.tapGraceSec))초 끝")
             } else if movementDetected {
-                transition(to: .moving, reason: "다시 이동 · 밝기 변화 \(changesInWindow)회 + 걸음 \(stepsRequired ? "\(stepsInWindow)" : "조건 꺼짐")")
+                creditDetectionTime(now: now)
+                transition(to: .moving, reason: "다시 이동 · \(movementReason)")
             } else {
                 logStepBlockIfNeeded(brightnessOK: brightnessOK, stepsOK: stepsOK)
             }
@@ -440,6 +489,32 @@ final class AlarmStateMachine {
         sound.ensurePlaying()
         volume = sound.systemVolume
         record(at: now, bv: b, delta: delta, significant: significant, totalSteps: totalSteps)
+    }
+
+    /// 카메라는 켜졌는데 밝기가 들어오지 않는 경우를 찾는다. 다시 들어오면 산책 미션으로 돌아간다.
+    private func watchCamera(hasBv: Bool, now: Date) {
+        guard requiresWalk, isSceneActive, !hasBv else {
+            noBvSince = nil
+            if hasBv, isCameraStalled {
+                isCameraStalled = false
+                cameraProblem = nil
+                AppLogger.shared.info("카메라 밝기 다시 읽힘", category: "machine")
+            }
+            return
+        }
+        let since = noBvSince ?? now
+        noBvSince = since
+        if cameraProblem == nil, now.timeIntervalSince(since) >= Self.cameraStallSec {
+            isCameraStalled = true
+            cameraProblem = "카메라에서 밝기를 읽지 못하고 있어요."
+            AppLogger.shared.error("카메라 밝기 없음 \(Int(Self.cameraStallSec))초 · 산책 없이 끌 수 있음", category: "machine")
+        }
+    }
+
+    /// 걷는다고 확인하기까지 걸린 시간도 실제로 걸은 시간이므로 누적에 더한다 (최대 WINDOW_SEC).
+    /// 전환하기 전에 불러야 한다.
+    private func creditDetectionTime(now: Date) {
+        movingSeconds += min(max(now.timeIntervalSince(stateEnteredAt), 0), params.windowSec)
     }
 
     /// 렌즈를 가렸다 떼는 경우: 밝기 변화는 충분한데 걸음이 없다. 한 번만 남긴다.
@@ -462,6 +537,9 @@ final class AlarmStateMachine {
         lastChangeAt = nil
         stepSamples = []
         lastStepAt = nil
+        lastGpsWalkAt = nil
+        isGpsWalking = false
+        LocationTracker.shared.resetWindow()
         changesInWindow = 0
         stepsInWindow = 0
         stillSeconds = 0
@@ -482,6 +560,9 @@ final class AlarmStateMachine {
             graceLeft: state == .grace ? graceRemaining : nil,
             appState: Self.appState(),
             volume: volume,
+            gpsWalking: isGpsWalking,
+            gpsSpeed: LocationTracker.shared.speed,
+            gpsDistance: hasGpsSignal ? LocationTracker.shared.distance(now: now) : nil,
             events: pendingEvents
         ))
         pendingEvents = []
@@ -530,6 +611,7 @@ final class AlarmStateMachine {
         sound.stop()
         let steps = StepCounter.shared.steps
         StepCounter.shared.stop()
+        LocationTracker.shared.stop()
         UIApplication.shared.isIdleTimerDisabled = false
         let total = now.timeIntervalSince(startedAt ?? now)
         AppLogger.shared.info(

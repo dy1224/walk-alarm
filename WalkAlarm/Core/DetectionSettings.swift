@@ -22,8 +22,8 @@ final class DetectionSettings {
         var minSteps = 5
         /// 다시 울리기까지의 무변화 시간 (초).
         var stillSec = 15.0
-        /// 화면을 두드렸을 때 소리를 미루는 시간 (초).
-        var tapGraceSec = 60.0
+        /// "멈춤" 버튼을 눌렀을 때 소리를 미루는 시간 (초).
+        var tapGraceSec = 30.0
         /// "도착했어요" 버튼이 활성화되는 누적 이동 시간 (초).
         var unlockSec = 600.0
 
@@ -63,6 +63,7 @@ final class DetectionSettings {
     }
 
     private static let key = "detection.values"
+    private static let pauseMigrationKey = "detection.pause30Migrated"
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var stored: Values
@@ -96,6 +97,16 @@ final class DetectionSettings {
             stored = saved
         } else {
             stored = Values()
+        }
+        // 0.7.0: 멈춤 기본값이 60초에서 30초로 바뀌었다. 예전 기본값을 저장해 둔 기기만 한 번 옮긴다.
+        if !defaults.bool(forKey: Self.pauseMigrationKey) {
+            if stored.tapGraceSec == 60 {
+                stored.tapGraceSec = 30
+                if let data = try? JSONEncoder().encode(stored) {
+                    defaults.set(data, forKey: Self.key)
+                }
+            }
+            defaults.set(true, forKey: Self.pauseMigrationKey)
         }
     }
 }

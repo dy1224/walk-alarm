@@ -50,6 +50,9 @@
 	<!-- 4단계: 걸음 수로 실제로 걷는지 확인 (렌즈 가리기 방지) -->
 	<key>NSMotionUsageDescription</key>
 	<string>알람이 울릴 때 실제로 걷고 있는지 걸음 수로 확인합니다. 걸음 기록은 기기 밖으로 보내지 않습니다.</string>
+	<!-- 7단계: GPS로 걷는지 확인. 울림 세션 중 앱이 화면에 있을 때만 쓴다 -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>알람이 울릴 때 실제로 걷고 있는지 확인합니다. 위치는 저장하거나 기기 밖으로 보내지 않습니다.</string>
 	<!-- 2단계: AlarmKit 알람 예약 -->
 	<key>NSAlarmKitUsageDescription</key>
 	<string>정해진 시각에 알람을 울리고, 산책을 마칠 때까지 알람을 이어 울리기 위해 사용합니다.</string>

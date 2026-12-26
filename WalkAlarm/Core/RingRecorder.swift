@@ -15,13 +15,17 @@ struct RingRow: Sendable {
     let graceLeft: Double?
     let appState: String
     let volume: Float
-    /// 지난 줄 이후 일어난 일(상태 전환·두드림·앱 이탈). `|`로 잇는다.
+    /// GPS 판정. 좌표는 남기지 않는다.
+    let gpsWalking: Bool
+    let gpsSpeed: Double?
+    let gpsDistance: Double?
+    /// 지난 줄 이후 일어난 일(상태 전환·멈춤 버튼·앱 이탈). `|`로 잇는다.
     let events: [String]
 }
 
 /// 울림 세션 전체를 CSV 한 파일로 남긴다: `Documents/RingSessions/ring-날짜-시각.csv`.
 ///
-/// 1초마다 한 줄. 상태 전환·두드림 같은 사건은 그 뒤 첫 줄의 `events` 열에 붙는다.
+/// 1초마다 한 줄. 상태 전환·멈춤 버튼 같은 사건은 그 뒤 첫 줄의 `events` 열에 붙는다.
 /// 파일 쓰기는 전용 큐에서만 한다.
 final class RingRecorder: @unchecked Sendable {
 
@@ -56,7 +60,7 @@ final class RingRecorder: @unchecked Sendable {
             c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0
         )
         let url = Self.directoryURL.appending(path: name)
-        let header = "time,elapsed_s,state,bv_mean,delta_bv,significant,changes_in_window,still_s,steps_total,steps_in_window,moving_s,grace_left_s,app_state,volume,events"
+        let header = "time,elapsed_s,state,bv_mean,delta_bv,significant,changes_in_window,still_s,steps_total,steps_in_window,moving_s,grace_left_s,app_state,volume,gps_walking,gps_speed_mps,gps_distance_m,events"
         queue.async { [self] in
             close()
             try? FileManager.default.createDirectory(at: Self.directoryURL, withIntermediateDirectories: true)
@@ -88,6 +92,9 @@ final class RingRecorder: @unchecked Sendable {
                 Self.num(r.graceLeft, 0),
                 r.appState,
                 Self.num(Double(r.volume), 2),
+                r.gpsWalking ? "1" : "0",
+                Self.num(r.gpsSpeed, 2),
+                Self.num(r.gpsDistance, 1),
                 Self.clean(r.events.joined(separator: "|")),
             ].joined(separator: ",")
             write(line)

@@ -37,6 +37,7 @@ struct RootView: View {
             AlarmScheduler.shared.requestSync()
             // 알람이 울릴 때 권한 창이 뜨지 않도록 미리 묻는다.
             StepCounter.shared.requestAuthorizationIfNeeded()
+            LocationTracker.shared.requestAuthorizationIfNeeded()
             startPendingSessionIfNeeded()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -47,6 +48,7 @@ struct RootView: View {
                 AlarmScheduler.shared.refreshAuthorization()
                 AlarmScheduler.shared.refreshAlarms()
                 StepCounter.shared.refreshStatus()
+                LocationTracker.shared.refreshStatus()
                 startPendingSessionIfNeeded()
                 // 연쇄 알람 시간대가 지났으면 다음 알람 시각 것으로 넘긴다.
                 AlarmScheduler.shared.requestSync()
@@ -56,6 +58,10 @@ struct RootView: View {
 
     /// 시스템 알람을 "미션 시작" 없이 끈 뒤 앱을 열었어도, 연쇄 알람 시간대면 울림 세션을 시작한다.
     private func startPendingSessionIfNeeded() {
+        if machine.state == .idle, AlarmScheduler.shared.hasUnfinishedSession {
+            machine.start(reason: "끝내지 않은 울림 다시 시작")
+            return
+        }
         guard machine.state == .idle,
               let base = AlarmScheduler.shared.pendingSessionBase else { return }
         AlarmStateMachine.shared.start(

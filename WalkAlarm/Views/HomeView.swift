@@ -10,6 +10,7 @@ struct HomeView: View {
     @State private var params = DetectionSettings.shared
     @State private var mission = MissionSettings.shared
     @State private var tasks = DailyTaskStore.shared
+    @State private var emergency = EmergencyExitLog.shared
     @State private var isPickerOpen = false
     @Environment(\.openURL) private var openURL
 
@@ -31,6 +32,9 @@ struct HomeView: View {
                         missionCard(started)
                     }
                     statusCard
+                    if !emergency.entriesThisMonth(now: Date()).isEmpty {
+                        emergencyCard
+                    }
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 28)
@@ -98,6 +102,19 @@ struct HomeView: View {
                     .font(Theme.title)
                     .foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var emergencyCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("이번 달 비상 종료 \(emergency.entriesThisMonth(now: Date()).count)번")
+                    .font(Theme.body)
+                    .foregroundStyle(Theme.dawnWarm)
+                Text(emergency.breakdown(now: Date()))
+                    .font(Theme.label)
+                    .foregroundStyle(Theme.inkSoft)
             }
         }
     }
@@ -194,7 +211,7 @@ struct HomeView: View {
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
                     Text(mission.requiresWalk
-                         ? "알람이 울리면 폰을 들고 밖으로 나가세요. 걷는 동안만 소리가 멈추고, 모두 \(unlockText) 걸으면 '도착했어요'를 누르고 오늘 꼭 할 일 하나를 적어 끌 수 있어요."
+                         ? "알람이 울리면 폰을 들고 밖으로 나가세요. GPS 이동이나 카메라로 읽은 밝기 변화(+ 걸음) 중 하나만 잡히면 산책으로 봐요. 걷는 동안만 소리가 멈추고, 모두 \(unlockText) 걸으면 '도착했어요'를 누르고 오늘 꼭 할 일 하나를 적어 끌 수 있어요."
                          : "알람이 울리면 오늘 꼭 할 일 하나를 적어 끌 수 있어요. 적는 동안에는 소리가 멈춰요.")
                         .font(Theme.label)
                         .foregroundStyle(Theme.inkSoft)

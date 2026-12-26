@@ -4,12 +4,14 @@ import SwiftUI
 ///
 /// 흐린 카메라 프리뷰 위에 Night → Dawn 그라데이션을 깔고, 누적 이동 시간 비율만큼 밝힌다.
 /// 가운데는 남은 시간(New York 세리프)과 실시간 Bv로 출렁이는 빛의 선.
-/// 화면 아무 곳이나 두드리면 GRACE(잠깐 멈춤)로 들어간다.
+/// "30초 멈춤" 버튼을 누르면 GRACE(잠깐 멈춤)로 들어간다. 화면을 두드리는 것으로는 멈추지 않는다.
 struct RingingView: View {
 
     @State private var machine = AlarmStateMachine.shared
     @State private var params = DetectionSettings.shared
     @State private var steps = StepCounter.shared
+    @State private var location = LocationTracker.shared
+    @State private var isEmergencyOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
 
@@ -31,17 +33,25 @@ struct RingingView: View {
                     .padding(.horizontal, 24)
 
                 LightLine(samples: machine.recentBv, mode: lineMode, reduceMotion: reduceMotion)
-                    .frame(height: 150)
+                    .frame(height: 110)
 
                 Spacer(minLength: 12)
 
                 VStack(spacing: 14) {
                     hint(fg)
+                    if machine.requiresWalk {
+                        pauseButton(fg)
+                    }
                     arriveButton
                     readout(fg)
+                    emergencyButton(fg)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 12)
+            }
+
+            if isEmergencyOpen, machine.state == .ringing || machine.state == .moving || machine.state == .grace {
+                EmergencyExitView { isEmergencyOpen = false }
             }
 
             if machine.state == .writing {
@@ -51,17 +61,14 @@ struct RingingView: View {
             if machine.state == .dismissed {
                 DawnBloom(
                     movingSeconds: machine.requiresWalk ? machine.movingSeconds : nil,
-                    task: DailyTaskStore.shared.todayText,
+                    task: machine.endedByEmergency ? nil : DailyTaskStore.shared.todayText,
+                    isEmergency: machine.endedByEmergency,
                     file: machine.sessionFile,
                     reduceMotion: reduceMotion
                 ) {
                     machine.close()
                 }
             }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            machine.tap()
         }
         .sensoryFeedback(trigger: machine.state) { old, new in
             Self.haptic(from: old, to: new)
@@ -153,7 +160,7 @@ struct RingingView: View {
         case .ringing where machine.canArrive:
             return "오늘 꼭 할 일 하나를 적으면 알람이 꺼져요."
         case .ringing:
-            return "폰을 들고 걸으면 소리가 멈춰요. 카메라가 바깥을 보게 들어 주세요."
+            return "걸으면 소리가 멈춰요. GPS 이동이나 주변 밝기 변화 중 하나만 잡히면 돼요. 카메라가 바깥을 보게 들어 주세요."
         case .moving:
             return "멈춰 서면 \(Int(v.stillSec))초 뒤 다시 울려요."
         case .grace:
@@ -167,13 +174,19 @@ struct RingingView: View {
         var out: [String] = []
         if let problem = machine.cameraProblem {
             out.append(problem)
+            out.append(machine.isWalkBlocked
+                ? "GPS도 쓸 수 없어 산책 없이 할 일만 적고 끌 수 있어요."
+                : "대신 GPS로 걷는지 확인해요. 밖으로 나가 주세요.")
+        }
+        if machine.requiresWalk, !location.isUsable, machine.cameraProblem == nil {
+            out.append("GPS를 쓸 수 없어(\(location.status.text)) 밝기 변화로만 판정해요.")
         }
         if machine.requiresWalk, !machine.stepsRequired {
             switch steps.status {
             case .notDetermined:
-                out.append("걸음 수 권한을 아직 받지 못해 밝기만으로 판정해요.")
+                out.append("걸음 수 권한을 아직 받지 못해 밝기 쪽은 걸음 없이 판정해요.")
             default:
-                out.append("걸음 수를 쓸 수 없어(\(steps.status.text)) 밝기만으로 판정해요.")
+                out.append("걸음 수를 쓸 수 없어(\(steps.status.text)) 밝기 쪽은 걸음 없이 판정해요.")
             }
         }
         if machine.volume < 0.3 {
@@ -221,9 +234,9 @@ struct RingingView: View {
         if !machine.requiresWalk {
             text = "적는 동안에는 소리가 멈춰요"
         } else if machine.state == .grace {
-            text = "잠깐 멈춤 · \(Int(machine.graceRemaining.rounded(.up)))초 남음 · 그동안 시간은 쌓이지 않아요"
+            text = "잠깐 멈춤 · \(Int(machine.graceRemaining.rounded(.up)))초 남음 · 걸으면 바로 다시 쌓여요"
         } else {
-            text = "화면을 두드리면 \(Int(params.values.tapGraceSec))초 동안 소리를 멈춰요 · 그동안 시간은 쌓이지 않아요"
+            text = "엘리베이터나 신호등에서는 멈춤을 누르세요 · 서 있는 시간은 쌓이지 않아요"
         }
         return Text(text)
             .font(Theme.label)
@@ -233,12 +246,32 @@ struct RingingView: View {
             .frame(maxWidth: .infinity)
     }
 
+    private func pauseButton(_ fg: Color) -> some View {
+        let isPaused = machine.state == .grace
+        return Button {
+            machine.pause()
+        } label: {
+            Label(
+                isPaused
+                    ? "\(Int(machine.graceRemaining.rounded(.up)))초 뒤 다시 울림"
+                    : "\(Int(params.values.tapGraceSec))초 멈춤",
+                systemImage: "pause.fill"
+            )
+            .font(Theme.body)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.glass)
+        .foregroundStyle(isPaused ? fg.opacity(0.5) : fg)
+        .disabled(isPaused)
+    }
+
     private var arriveButton: some View {
         Button {
             machine.arrive()
         } label: {
             VStack(spacing: 3) {
-                Text(machine.requiresWalk && !machine.hasArrived ? "도착했어요" : "할 일 적기")
+                Text(machine.requiresWalk && !machine.hasArrived && !machine.isWalkBlocked ? "도착했어요" : "할 일 적기")
                     .font(Theme.body)
                 Text(arriveCaption)
                     .font(Theme.label)
@@ -261,7 +294,7 @@ struct RingingView: View {
             return "\(AlarmStateMachine.clock(machine.remainingSeconds.rounded(.up))) 더 걸으면 눌러져요"
         }
         if machine.state == .ringing {
-            return "걸으면서 누르거나, 화면을 두드린 뒤 눌러 주세요"
+            return "걸으면서 누르거나, 멈춤을 누른 뒤 눌러 주세요"
         }
         return ""
     }
@@ -278,11 +311,43 @@ struct RingingView: View {
         let v = params.values
         let bv = machine.currentBv.map { String(format: "%.1f", $0) } ?? "–"
         let stepText = machine.stepsRequired ? "\(machine.stepsInWindow)/\(v.minSteps)" : "끔"
-        return Text("Bv \(bv) · 변화 \(machine.changesInWindow)/\(v.minChanges) · 걸음 \(stepText) · 무변화 \(Int(machine.stillSeconds))초 · 누적 \(AlarmStateMachine.clock(machine.movingSeconds))")
-            .font(Theme.mono)
-            .foregroundStyle(fg.opacity(0.55))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+        return VStack(spacing: 6) {
+            HStack(spacing: 18) {
+                Label("밝기 변화 \(machine.changesInWindow)/\(v.minChanges)", systemImage: "sun.max")
+                Label("걸음 \(stepText)", systemImage: "figure.walk")
+            }
+            .font(Theme.label)
+            .foregroundStyle(fg.opacity(0.85))
+            Label("또는 GPS · \(gpsText)", systemImage: "location")
+                .font(Theme.label)
+                .foregroundStyle(fg.opacity(0.85))
+            Text("밝기 \(bv) · 무변화 \(Int(machine.stillSeconds))초 · 누적 \(AlarmStateMachine.clock(machine.movingSeconds))")
+                .font(Theme.mono)
+                .foregroundStyle(fg.opacity(0.55))
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+    }
+
+    private var gpsText: String {
+        guard location.isUsable else { return location.status.text }
+        if machine.isGpsWalking { return "걷는 중" }
+        return machine.hasGpsSignal ? "움직임 없음" : "신호 약함"
+    }
+
+    private func emergencyButton(_ fg: Color) -> some View {
+        Button {
+            isEmergencyOpen = true
+        } label: {
+            Text("비상 종료")
+                .font(Theme.label)
+                .underline()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(fg.opacity(0.6))
     }
 
     // MARK: - 햅틱
@@ -313,6 +378,7 @@ private struct DawnBloom: View {
     /// 산책 없는 미션이면 nil.
     let movingSeconds: Double?
     let task: String?
+    let isEmergency: Bool
     let file: URL?
     let reduceMotion: Bool
     let onClose: () -> Void
@@ -337,7 +403,7 @@ private struct DawnBloom: View {
 
                 VStack(spacing: 14) {
                     Spacer()
-                    Text("좋은 아침이에요")
+                    Text(isEmergency ? "알람을 껐어요" : "좋은 아침이에요")
                         .font(Theme.display(44))
                         .foregroundStyle(Theme.night)
                     if let task {
@@ -350,7 +416,11 @@ private struct DawnBloom: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
                     }
-                    if let movingSeconds {
+                    if isEmergency {
+                        Text("오늘 남은 알람도 모두 껐어요")
+                            .font(Theme.body)
+                            .foregroundStyle(Theme.night.opacity(0.7))
+                    } else if let movingSeconds {
                         Text("오늘 \(AlarmStateMachine.clock(movingSeconds)) 걸었어요")
                             .font(Theme.body)
                             .foregroundStyle(Theme.night.opacity(0.7))
